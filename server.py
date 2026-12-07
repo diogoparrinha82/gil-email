@@ -335,8 +335,13 @@ def ler_email(uid: str, pasta: str = "INBOX") -> dict:
         box.logout()
 
 
-_FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"
+_FONT = "Arial,Helvetica,sans-serif"
 _LINK = re.compile(r"(?<![\w@/])((?:https?://)?(?:www\.)?(?:instagram\.com|tiktok\.com|pinterest\.com|[a-z0-9-]+\.[a-z]{2,})/[^\s<]*)", re.I)
+
+
+def _sig_space(texto: str) -> str:
+    """Garante uma linha em branco entre o título e os links da assinatura."""
+    return re.sub(r"(Content Creator / Entrepreneur / Model)[ \t]*\n(?=instagram\.com/claudyamoreira)", r"\1\n\n", texto)
 
 
 def _html_body(texto: str) -> str:
@@ -390,6 +395,7 @@ def criar_rascunho(para: str, assunto: str, corpo: str, cc: str | None = None,
                 os_subj = str(orig.get("Subject", ""))
                 subject = os_subj if os_subj.lower().startswith("re:") else "Re: " + os_subj
         msg["Subject"] = subject
+        corpo = _sig_space(corpo)
         msg.set_content(corpo)
         msg.add_alternative(_html_body(corpo), subtype="html")
         try:
