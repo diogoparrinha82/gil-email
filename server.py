@@ -443,6 +443,45 @@ def mover_para_central(uid: str, pasta_origem: str = "INBOX") -> dict:
         box.logout()
 
 
+@mcp.tool()
+def apagar_rascunho(uid: str) -> dict:
+    """Tira um rascunho da pasta Rascunhos e põe-no no Lixo (recuperável).
+
+    Só funciona na pasta Rascunhos e só em mensagens marcadas como rascunho.
+    Não mexe em mais nenhuma pasta nem em emails recebidos ou enviados.
+    """
+    box = _connect()
+    try:
+        drafts = _find_folder(box, "\\Drafts", ["Drafts", "Rascunhos", "INBOX.Drafts"])
+        trash = _find_folder(box, "\\Trash", ["Trash", "Lixo", "Deleted Items", "INBOX.Trash"])
+        typ, _ = box.select(_q(drafts), readonly=False)
+        if typ != "OK":
+            raise RuntimeError("Não consegui abrir os Rascunhos.")
+        typ, data = box.uid("FETCH", uid.encode(), "(FLAGS)")
+        if typ != "OK" or not data or data[0] is None:
+            raise RuntimeError("Esse rascunho não existe na pasta Rascunhos.")
+        flags = data[0].decode() if isinstance(data[0], bytes) else str(data[0])
+        if "\\Draft" not in flags:
+            raise RuntimeError("Essa mensagem não está marcada como rascunho; não lhe toco.")
+        caps = [c.decode() if isinstance(c, bytes) else c for c in box.capabilities]
+        if "MOVE" in caps:
+            typ, resp = box.uid("MOVE", uid.encode(), _q(trash))
+            if typ != "OK":
+                raise RuntimeError(f"O servidor recusou: {resp}")
+        else:
+            typ, resp = box.uid("COPY", uid.encode(), _q(trash))
+            if typ != "OK":
+                raise RuntimeError(f"O servidor recusou: {resp}")
+            box.uid("STORE", uid.encode(), "+FLAGS.SILENT", "(\\Deleted)")
+            if "UIDPLUS" in caps:
+                box.uid("EXPUNGE", uid.encode())
+            else:
+                box.expunge()
+        return {"ok": True, "uid": uid, "pasta": _utf7_decode(trash)}
+    finally:
+        box.logout()
+
+
 # ---------- App ----------
 
 app = mcp.streamable_http_app()
