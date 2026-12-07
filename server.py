@@ -46,7 +46,8 @@ mcp = FastMCP(
     instructions=(
         "Caixa de email profissional de parcerias da Claudya Moreira. "
         "Podes listar, ler e procurar emails e criar rascunhos. Não é possível enviar: "
-        "os rascunhos ficam na pasta Rascunhos para a Claudya rever e enviar."
+        "os rascunhos ficam na pasta Rascunhos para a Claudya rever e enviar. "
+        "As conversas das parcerias da Central ficam na pasta Claude Central."
     ),
     host="0.0.0.0",
     port=int(os.environ.get("PORT", "8000")),
@@ -378,6 +379,66 @@ def criar_rascunho(para: str, assunto: str, corpo: str, cc: str | None = None,
             raise RuntimeError(f"O servidor recusou o rascunho: {resp}")
         return {"ok": True, "pasta": _utf7_decode(drafts), "para": msg["To"], "assunto": subject,
                 "nota": "Rascunho guardado. Não foi enviado."}
+    finally:
+        box.logout()
+
+
+CENTRAL_FOLDER = os.environ.get("CENTRAL_FOLDER", "Claude Central")
+
+
+def _ensure_central(box) -> str:
+    for f in _folders(box):
+        if f["nome"].lower() == CENTRAL_FOLDER.lower():
+            return f["imap"]
+    name = _utf7_encode(CENTRAL_FOLDER)
+    typ, resp = box.create(_q(name))
+    if typ != "OK":
+        raise RuntimeError(f"Não consegui criar a pasta {CENTRAL_FOLDER}: {resp}")
+    box.subscribe(_q(name))
+    return name
+
+
+@mcp.tool()
+def criar_pasta_central() -> dict:
+    """Cria (se ainda não existir) a pasta "Claude Central", onde ficam as conversas das parcerias da Central."""
+    box = _connect()
+    try:
+        name = _ensure_central(box)
+        return {"ok": True, "pasta": _utf7_decode(name)}
+    finally:
+        box.logout()
+
+
+@mcp.tool()
+def mover_para_central(uid: str, pasta_origem: str = "INBOX") -> dict:
+    """Move um email (da Entrada ou de Enviados) para a pasta "Claude Central".
+
+    Só move para essa pasta. Não apaga nada: o email continua inteiro, só muda de pasta.
+    """
+    box = _connect()
+    try:
+        dest = _ensure_central(box)
+        src = _resolve_folder(box, pasta_origem)
+        if src.lower() == dest.lower():
+            return {"ok": True, "nota": "Já está na pasta Claude Central."}
+        typ, _ = box.select(_q(src), readonly=False)
+        if typ != "OK":
+            raise RuntimeError(f"Não consegui abrir {pasta_origem}.")
+        caps = [c.decode() if isinstance(c, bytes) else c for c in box.capabilities]
+        if "MOVE" in caps:
+            typ, resp = box.uid("MOVE", uid.encode(), _q(dest))
+            if typ != "OK":
+                raise RuntimeError(f"O servidor recusou mover: {resp}")
+            return {"ok": True, "movido": True, "pasta": CENTRAL_FOLDER}
+        typ, resp = box.uid("COPY", uid.encode(), _q(dest))
+        if typ != "OK":
+            raise RuntimeError(f"O servidor recusou copiar: {resp}")
+        if "UIDPLUS" in caps:
+            box.uid("STORE", uid.encode(), "+FLAGS.SILENT", "(\\Deleted)")
+            box.uid("EXPUNGE", uid.encode())
+            return {"ok": True, "movido": True, "pasta": CENTRAL_FOLDER}
+        return {"ok": True, "movido": False, "copiado": True, "pasta": CENTRAL_FOLDER,
+                "nota": "O servidor não permite mover com segurança: ficou uma cópia na Claude Central e o original no sítio."}
     finally:
         box.logout()
 
