@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: gil-email
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: EMAIL_USER
+        value: info@claudyamoreira.com
+      - key: IMAP_HOST
+        value: imap.secureserver.net
+      - key: IMAP_PORT
+        value: "993"
+      - key: FROM_NAME
+        value: Claudya Moreira
+      - key: EMAIL_PASSWORD
+        sync: false
+      - key: MCP_TOKEN
+        sync: false

@@ -1,0 +1,397 @@
+"""Gil · conector de email (IMAP) para a Central da Claudya.
+
+Lê, procura e cria rascunhos numa caixa IMAP (por exemplo o email da GoDaddy).
+Nunca envia: não há nenhuma ferramenta de envio.
+
+Variáveis de ambiente:
+  EMAIL_USER       endereço da caixa (ex.: info@claudyamoreira.com)
+  EMAIL_PASSWORD   palavra-passe da caixa (escrita só no Render)
+  IMAP_HOST        servidor IMAP (por defeito imap.secureserver.net)
+  IMAP_PORT        porta IMAP (por defeito 993)
+  IMAP_SECURITY    ssl (por defeito) ou starttls
+  FROM_NAME        nome do remetente nos rascunhos (por defeito Claudya Moreira)
+  MCP_TOKEN        chave secreta que faz parte do endereço do conector
+"""
+from __future__ import annotations
+
+import base64
+import email
+import email.policy
+import html
+import imaplib
+import os
+import re
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from email.utils import formataddr, make_msgid, parsedate_to_datetime, getaddresses
+
+import uvicorn
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.responses import PlainTextResponse
+
+USER = os.environ.get("EMAIL_USER", "")
+PASSWORD = os.environ.get("EMAIL_PASSWORD", "")
+HOST = os.environ.get("IMAP_HOST", "imap.secureserver.net")
+PORT = int(os.environ.get("IMAP_PORT", "993"))
+SECURITY = os.environ.get("IMAP_SECURITY", "ssl").lower()  # ssl ou starttls
+FROM_NAME = os.environ.get("FROM_NAME", "Claudya Moreira")
+TOKEN = os.environ.get("MCP_TOKEN") or ""
+if len(TOKEN) < 24:
+    # Sem chave forte o conector não arranca em modo público.
+    raise SystemExit("MCP_TOKEN em falta ou demasiado curto (mínimo 24 caracteres).")
+
+mcp = FastMCP(
+    "Gil · Email",
+    instructions=(
+        "Caixa de email profissional de parcerias da Claudya Moreira. "
+        "Podes listar, ler e procurar emails e criar rascunhos. Não é possível enviar: "
+        "os rascunhos ficam na pasta Rascunhos para a Claudya rever e enviar."
+    ),
+    host="0.0.0.0",
+    port=int(os.environ.get("PORT", "8000")),
+    streamable_http_path=f"/{TOKEN}/mcp",
+    stateless_http=True,
+    json_response=True,
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
+
+
+# ---------- IMAP helpers ----------
+
+def _connect() -> imaplib.IMAP4_SSL:
+    if not USER or not PASSWORD:
+        raise RuntimeError("EMAIL_USER ou EMAIL_PASSWORD não configurados no Render.")
+    if SECURITY == "starttls":
+        box = imaplib.IMAP4(HOST, PORT, timeout=30)
+        box.starttls()
+    else:
+        box = imaplib.IMAP4_SSL(HOST, PORT, timeout=30)
+    box.login(USER, PASSWORD)
+    return box
+
+
+def _utf7_decode(s: str) -> str:
+    """Decodifica nomes de pastas em UTF-7 modificado (RFC 3501)."""
+    def dec(m):
+        b = m.group(1)
+        if b == "":
+            return "&"
+        b = b.replace(",", "/")
+        b += "=" * (-len(b) % 4)
+        return base64.b64decode(b).decode("utf-16-be")
+    return re.sub(r"&([^-]*)-", dec, s)
+
+
+def _utf7_encode(s: str) -> str:
+    out, buf = [], ""
+    def flush():
+        nonlocal buf
+        if buf:
+            enc = base64.b64encode(buf.encode("utf-16-be")).decode().rstrip("=").replace("/", ",")
+            out.append("&" + enc + "-")
+            buf = ""
+    for ch in s:
+        if 0x20 <= ord(ch) <= 0x7E:
+            flush()
+            out.append("&-" if ch == "&" else ch)
+        else:
+            buf += ch
+    flush()
+    return "".join(out)
+
+
+_LIST_RE = re.compile(r'\((?P<flags>[^)]*)\) (?P<delim>"[^"]*"|NIL) (?P<name>.+)')
+
+
+def _folders(box) -> list[dict]:
+    typ, data = box.list()
+    res = []
+    for raw in data or []:
+        if not raw:
+            continue
+        line = raw.decode(errors="replace") if isinstance(raw, bytes) else str(raw)
+        m = _LIST_RE.match(line)
+        if not m:
+            continue
+        name = m.group("name").strip()
+        if name.startswith('"') and name.endswith('"'):
+            name = name[1:-1].replace('\\"', '"')
+        res.append({"nome": _utf7_decode(name), "imap": name, "flags": m.group("flags")})
+    return res
+
+
+def _find_folder(box, special: str, guesses: list[str]) -> str:
+    fl = _folders(box)
+    for f in fl:
+        if special.lower() in f["flags"].lower():
+            return f["imap"]
+    low = {f["nome"].lower(): f["imap"] for f in fl}
+    for g in guesses:
+        for name, imap_name in low.items():
+            if name == g.lower() or name.endswith("." + g.lower()) or name.endswith("/" + g.lower()):
+                return imap_name
+    raise RuntimeError(f"Não encontrei a pasta {special}. Pastas: {[f['nome'] for f in fl]}")
+
+
+def _resolve_folder(box, pasta: str) -> str:
+    p = (pasta or "INBOX").strip()
+    alias = p.lower()
+    if alias in ("inbox", "entrada", "caixa de entrada"):
+        return "INBOX"
+    if alias in ("enviados", "sent", "itens enviados"):
+        return _find_folder(box, "\\Sent", ["Sent", "Sent Items", "Enviados", "Itens Enviados"])
+    if alias in ("rascunhos", "drafts"):
+        return _find_folder(box, "\\Drafts", ["Drafts", "Rascunhos"])
+    for f in _folders(box):
+        if f["nome"].lower() == alias or f["imap"].lower() == alias:
+            return f["imap"]
+    return _utf7_encode(p)
+
+
+def _q(name: str) -> str:
+    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _select(box, pasta: str) -> str:
+    name = _resolve_folder(box, pasta)
+    typ, _ = box.select(_q(name), readonly=True)
+    if typ != "OK":
+        raise RuntimeError(f"Não consegui abrir a pasta {pasta}.")
+    return name
+
+
+def _imap_date(d: str) -> str:
+    dt = datetime.strptime(d[:10], "%Y-%m-%d")
+    return dt.strftime("%d-%b-%Y")
+
+
+def _text_of(msg) -> tuple[str, list[str]]:
+    plain, htmls, files = [], [], []
+    for part in msg.walk() if msg.is_multipart() else [msg]:
+        if part.is_multipart():
+            continue
+        disp = (part.get_content_disposition() or "").lower()
+        fname = part.get_filename()
+        if disp == "attachment" or (fname and disp != "inline"):
+            files.append(fname or "anexo")
+            continue
+        ctype = part.get_content_type()
+        try:
+            content = part.get_content()
+        except Exception:
+            payload = part.get_payload(decode=True) or b""
+            content = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+        if ctype == "text/plain":
+            plain.append(content)
+        elif ctype == "text/html":
+            htmls.append(content)
+    if plain:
+        text = "\n".join(plain)
+    elif htmls:
+        t = re.sub(r"(?is)<(script|style).*?</\1>", "", "\n".join(htmls))
+        t = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>", "\n", t)
+        t = re.sub(r"<[^>]+>", "", t)
+        text = html.unescape(t)
+    else:
+        text = ""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text, files
+
+
+def _summary(uid: str, msg, flags: str, folder: str) -> dict:
+    try:
+        when = parsedate_to_datetime(msg.get("Date")).astimezone(timezone.utc).isoformat()
+    except Exception:
+        when = msg.get("Date", "")
+    text, files = _text_of(msg)
+    return {
+        "uid": uid,
+        "pasta": _utf7_decode(folder),
+        "data": when,
+        "de": str(msg.get("From", "")),
+        "para": str(msg.get("To", "")),
+        "cc": str(msg.get("Cc", "") or ""),
+        "assunto": str(msg.get("Subject", "")),
+        "message_id": str(msg.get("Message-ID", "") or ""),
+        "lido": "\\Seen" in flags,
+        "anexos": files,
+        "excerto": re.sub(r"\s+", " ", text)[:240],
+    }
+
+
+def _fetch(box, uids: list[bytes], folder: str, headers_only: bool = False) -> list[dict]:
+    out = []
+    for uid in uids:
+        what = "(FLAGS BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.4000>)" if headers_only else "(FLAGS BODY.PEEK[])"
+        typ, data = box.uid("FETCH", uid, what)
+        if typ != "OK" or not data:
+            continue
+        raw, flags = b"", ""
+        for item in data:
+            if isinstance(item, tuple):
+                flags += item[0].decode(errors="replace")
+                raw += item[1]
+            elif isinstance(item, bytes):
+                flags += item.decode(errors="replace")
+        msg = email.message_from_bytes(raw, policy=email.policy.default)
+        out.append(_summary(uid.decode(), msg, flags, folder))
+    return out
+
+
+def _search(box, criteria: list[str]) -> list[bytes]:
+    try:
+        typ, data = box.uid("SEARCH", "CHARSET", "UTF-8", *criteria)
+    except imaplib.IMAP4.error:
+        typ, data = box.uid("SEARCH", *[c.encode("ascii", "ignore").decode() for c in criteria])
+    if typ != "OK" or not data or not data[0]:
+        return []
+    return data[0].split()
+
+
+# ---------- Ferramentas ----------
+
+@mcp.tool()
+def pastas() -> list[dict]:
+    """Lista as pastas da caixa de email (Entrada, Enviados, Rascunhos e outras)."""
+    box = _connect()
+    try:
+        return [{"nome": f["nome"], "flags": f["flags"]} for f in _folders(box)]
+    finally:
+        box.logout()
+
+
+@mcp.tool()
+def listar_emails(pasta: str = "INBOX", desde: str | None = None, so_nao_lidos: bool = False, limite: int = 20) -> list[dict]:
+    """Lista os emails mais recentes de uma pasta, do mais novo para o mais antigo.
+
+    pasta: "INBOX" (entrada), "Enviados", "Rascunhos" ou o nome de outra pasta.
+    desde: data AAAA-MM-DD; só emails a partir desse dia.
+    so_nao_lidos: só emails por ler.
+    limite: máximo de emails (1 a 50).
+    Não marca nada como lido.
+    """
+    limite = max(1, min(int(limite), 50))
+    box = _connect()
+    try:
+        folder = _select(box, pasta)
+        crit = []
+        if desde:
+            crit += ["SINCE", _imap_date(desde)]
+        if so_nao_lidos:
+            crit.append("UNSEEN")
+        uids = _search(box, crit or ["ALL"])
+        uids = uids[-limite:][::-1]
+        return _fetch(box, uids, folder, headers_only=True)
+    finally:
+        box.logout()
+
+
+@mcp.tool()
+def procurar_emails(texto: str, pasta: str = "INBOX", desde: str | None = None, limite: int = 20) -> list[dict]:
+    """Procura emails por texto (remetente, assunto ou corpo) numa pasta.
+
+    Para procurar por remetente basta pôr o email ou o domínio, por exemplo "dior.com".
+    desde: data AAAA-MM-DD opcional. Devolve os mais recentes primeiro.
+    """
+    limite = max(1, min(int(limite), 50))
+    box = _connect()
+    try:
+        folder = _select(box, pasta)
+        base = ["SINCE", _imap_date(desde)] if desde else []
+        seen: dict[bytes, None] = {}
+        for crit in (["FROM", texto], ["TO", texto], ["SUBJECT", texto], ["TEXT", texto]):
+            for u in _search(box, base + crit):
+                seen[u] = None
+        uids = sorted(seen, key=lambda u: int(u))[-limite:][::-1]
+        return _fetch(box, uids, folder, headers_only=True)
+    finally:
+        box.logout()
+
+
+@mcp.tool()
+def ler_email(uid: str, pasta: str = "INBOX") -> dict:
+    """Lê um email completo pelo uid (dado por listar_emails ou procurar_emails). Não o marca como lido."""
+    box = _connect()
+    try:
+        folder = _select(box, pasta)
+        typ, data = box.uid("FETCH", uid.encode(), "(FLAGS BODY.PEEK[])")
+        raw, flags = b"", ""
+        for item in data or []:
+            if isinstance(item, tuple):
+                flags += item[0].decode(errors="replace")
+                raw += item[1]
+        if not raw:
+            raise RuntimeError(f"Email {uid} não encontrado em {pasta}.")
+        msg = email.message_from_bytes(raw, policy=email.policy.default)
+        res = _summary(uid, msg, flags, folder)
+        text, _ = _text_of(msg)
+        res["corpo"] = text[:20000]
+        res["references"] = str(msg.get("References", "") or "")
+        return res
+    finally:
+        box.logout()
+
+
+@mcp.tool()
+def criar_rascunho(para: str, assunto: str, corpo: str, cc: str | None = None,
+                   responder_a_uid: str | None = None, pasta_original: str = "INBOX") -> dict:
+    """Cria um rascunho na pasta Rascunhos da caixa. NÃO envia.
+
+    para: um ou mais emails separados por vírgula.
+    corpo: texto simples do email.
+    responder_a_uid: uid do email a que se responde (fica na mesma conversa).
+    """
+    box = _connect()
+    try:
+        msg = EmailMessage()
+        msg["From"] = formataddr((FROM_NAME, USER))
+        msg["To"] = ", ".join(a for _, a in getaddresses([para]) if a)
+        if cc:
+            msg["Cc"] = ", ".join(a for _, a in getaddresses([cc]) if a)
+        msg["Date"] = email.utils.format_datetime(datetime.now(timezone.utc))
+        msg["Message-ID"] = make_msgid(domain=USER.split("@")[-1] or None)
+        subject = assunto
+        if responder_a_uid:
+            _select(box, pasta_original)
+            typ, data = box.uid("FETCH", responder_a_uid.encode(), "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID REFERENCES SUBJECT)])")
+            hdr = b"".join(i[1] for i in (data or []) if isinstance(i, tuple))
+            orig = email.message_from_bytes(hdr, policy=email.policy.default)
+            mid = str(orig.get("Message-ID", "") or "").strip()
+            if mid:
+                msg["In-Reply-To"] = mid
+                msg["References"] = (str(orig.get("References", "") or "") + " " + mid).strip()
+            if not subject:
+                os_subj = str(orig.get("Subject", ""))
+                subject = os_subj if os_subj.lower().startswith("re:") else "Re: " + os_subj
+        msg["Subject"] = subject
+        msg.set_content(corpo)
+        try:
+            drafts = _find_folder(box, "\\Drafts", ["Drafts", "Rascunhos", "INBOX.Drafts"])
+        except RuntimeError:
+            drafts = "Drafts"
+            box.create(_q(drafts))
+        now = imaplib.Time2Internaldate(datetime.now(timezone.utc))
+        typ, resp = box.append(_q(drafts), "(\\Draft \\Seen)", now, msg.as_bytes(policy=email.policy.SMTP))
+        if typ != "OK":
+            raise RuntimeError(f"O servidor recusou o rascunho: {resp}")
+        return {"ok": True, "pasta": _utf7_decode(drafts), "para": msg["To"], "assunto": subject,
+                "nota": "Rascunho guardado. Não foi enviado."}
+    finally:
+        box.logout()
+
+
+# ---------- App ----------
+
+app = mcp.streamable_http_app()
+
+
+async def health(request):
+    return PlainTextResponse("ok")
+
+app.add_route("/", health, methods=["GET", "HEAD"])
+app.add_route("/health", health, methods=["GET", "HEAD"])
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
