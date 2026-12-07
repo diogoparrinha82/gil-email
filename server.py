@@ -444,6 +444,33 @@ def mover_para_central(uid: str, pasta_origem: str = "INBOX") -> dict:
 
 
 @mcp.tool()
+def marcar_central(uid: str, pasta: str = "INBOX") -> dict:
+    """Marca um email da Central com a etiqueta "Claude Central", sem o mudar de pasta.
+
+    Põe a bandeira laranja (visível no Mail do iPhone e do Mac) e a palavra-chave
+    ClaudeCentral. O email fica onde está e não é marcado como lido.
+    """
+    box = _connect()
+    try:
+        folder = _resolve_folder(box, pasta)
+        typ, _ = box.select(_q(folder), readonly=False)
+        if typ != "OK":
+            raise RuntimeError(f"Não consegui abrir a pasta {pasta}.")
+        typ, data = box.uid("FETCH", uid.encode(), "(FLAGS)")
+        if typ != "OK" or not data or data[0] is None:
+            raise RuntimeError("Esse email não existe nessa pasta.")
+        flags = "(\\Flagged $MailFlagBit0 ClaudeCentral)"
+        typ, resp = box.uid("STORE", uid.encode(), "+FLAGS.SILENT", flags)
+        if typ != "OK":
+            typ, resp = box.uid("STORE", uid.encode(), "+FLAGS.SILENT", "(\\Flagged $MailFlagBit0)")
+            if typ != "OK":
+                raise RuntimeError(f"O servidor recusou: {resp}")
+        return {"ok": True, "uid": uid, "pasta": _utf7_decode(folder), "etiqueta": "Claude Central (bandeira laranja)"}
+    finally:
+        box.logout()
+
+
+@mcp.tool()
 def apagar_rascunho(uid: str) -> dict:
     """Tira um rascunho da pasta Rascunhos e põe-no no Lixo (recuperável).
 
