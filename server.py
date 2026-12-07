@@ -335,6 +335,29 @@ def ler_email(uid: str, pasta: str = "INBOX") -> dict:
         box.logout()
 
 
+_FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"
+_LINK = re.compile(r"(?<![\w@/])((?:https?://)?(?:www\.)?(?:instagram\.com|tiktok\.com|pinterest\.com|[a-z0-9-]+\.[a-z]{2,})/[^\s<]*)", re.I)
+
+
+def _html_body(texto: str) -> str:
+    """Texto simples em HTML com a fonte de sistema; links da assinatura clicáveis."""
+    def linkify(linha: str) -> str:
+        out, last = [], 0
+        for m in _LINK.finditer(linha):
+            out.append(html.escape(linha[last:m.start()]))
+            url = m.group(1)
+            href = url if url.lower().startswith("http") else "https://" + url
+            out.append(f'<a href="{html.escape(href)}" style="color:#1a0dab">{html.escape(url)}</a>')
+            last = m.end()
+        out.append(html.escape(linha[last:]))
+        return "".join(out)
+    paras = [p for p in texto.replace("\r\n", "\n").split("\n\n")]
+    blocos = "".join(
+        f'<p style="margin:0 0 14px 0">{"<br>".join(linkify(l) for l in p.split(chr(10)))}</p>' for p in paras)
+    return (f'<!DOCTYPE html><html><body style="margin:0"><div style="font-family:{_FONT};'
+            f'font-size:14px;line-height:1.45;color:#000">{blocos}</div></body></html>')
+
+
 @mcp.tool()
 def criar_rascunho(para: str, assunto: str, corpo: str, cc: str | None = None,
                    responder_a_uid: str | None = None, pasta_original: str = "INBOX") -> dict:
@@ -368,6 +391,7 @@ def criar_rascunho(para: str, assunto: str, corpo: str, cc: str | None = None,
                 subject = os_subj if os_subj.lower().startswith("re:") else "Re: " + os_subj
         msg["Subject"] = subject
         msg.set_content(corpo)
+        msg.add_alternative(_html_body(corpo), subtype="html")
         try:
             drafts = _find_folder(box, "\\Drafts", ["Drafts", "Rascunhos", "INBOX.Drafts"])
         except RuntimeError:
