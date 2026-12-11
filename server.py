@@ -167,6 +167,32 @@ def _imap_date(d: str) -> str:
     return dt.strftime("%d-%b-%Y")
 
 
+def _html_of(msg) -> str:
+    out = []
+    for part in msg.walk() if msg.is_multipart() else [msg]:
+        if part.is_multipart() or part.get_content_type() != "text/html":
+            continue
+        if (part.get_content_disposition() or "").lower() == "attachment":
+            continue
+        try:
+            out.append(part.get_content())
+        except Exception:
+            payload = part.get_payload(decode=True) or b""
+            out.append(payload.decode(part.get_content_charset() or "utf-8", errors="replace"))
+    return "\n".join(out)
+
+
+_A = re.compile(r'(?is)<a\b[^>]*?href\s*=\s*["\']([^"\']+)["\'][^>]*>(.*?)</a>')
+
+
+def _links_of(h: str) -> list[dict]:
+    res = []
+    for m in _A.finditer(h or ""):
+        t = html.unescape(re.sub(r"<[^>]+>", "", m.group(2))).strip()
+        res.append({"texto": re.sub(r"\s+", " ", t), "url": html.unescape(m.group(1))})
+    return res
+
+
 def _text_of(msg) -> tuple[str, list[str]]:
     plain, htmls, files = [], [], []
     for part in msg.walk() if msg.is_multipart() else [msg]:
@@ -312,8 +338,12 @@ def procurar_emails(texto: str, pasta: str = "INBOX", desde: str | None = None, 
 
 
 @mcp.tool()
-def ler_email(uid: str, pasta: str = "INBOX") -> dict:
-    """Lê um email completo pelo uid (dado por listar_emails ou procurar_emails). Não o marca como lido."""
+def ler_email(uid: str, pasta: str = "INBOX", incluir_html: bool = False) -> dict:
+    """Lê um email completo pelo uid (dado por listar_emails ou procurar_emails). Não o marca como lido.
+
+    Devolve também "links": cada link do email com o texto onde está e o endereço.
+    incluir_html: devolve também o HTML original do email em "html".
+    """
     box = _connect()
     try:
         folder = _select(box, pasta)
@@ -329,6 +359,10 @@ def ler_email(uid: str, pasta: str = "INBOX") -> dict:
         res = _summary(uid, msg, flags, folder)
         text, _ = _text_of(msg)
         res["corpo"] = text[:20000]
+        h = _html_of(msg)
+        res["links"] = _links_of(h)
+        if incluir_html:
+            res["html"] = h[:80000]
         res["references"] = str(msg.get("References", "") or "")
         return res
     finally:
@@ -336,6 +370,12 @@ def ler_email(uid: str, pasta: str = "INBOX") -> dict:
 
 
 _FONT = "Arial,Helvetica,sans-serif"
+_MD = re.compile(r"\[([^\]\n]+)\]\(([^)\s]+)\)")
+
+
+def _plain(texto: str) -> str:
+    """Na versão em texto simples, [texto](url) fica só texto (url)."""
+    return _MD.sub(lambda m: f"{m.group(1)} ({m.group(2)})", texto)
 _LINK = re.compile(r"(?<![\w@/])((?:https?://)?(?:www\.)?(?:instagram\.com|tiktok\.com|pinterest\.com|[a-z0-9-]+\.[a-z]{2,})/[^\s<]*)", re.I)
 
 
@@ -352,6 +392,18 @@ def _html_body(texto: str) -> str:
     st = f"font-family:{_FONT};font-size:14px;line-height:1.45;color:#000000"
 
     def linkify(linha: str) -> str:
+        partes, last = [], 0
+        for m in _MD.finditer(linha):
+            partes.append(_auto(linha[last:m.start()]))
+            href = m.group(2)
+            href = href if href.lower().startswith(("http", "mailto:")) else "https://" + href
+            partes.append(f'<a href="{html.escape(href)}" style="font-family:{_FONT};color:#1a0dab">'
+                          f'{html.escape(m.group(1))}</a>')
+            last = m.end()
+        partes.append(_auto(linha[last:]))
+        return "".join(partes)
+
+    def _auto(linha: str) -> str:
         out, last = [], 0
         for m in _LINK.finditer(linha):
             out.append(html.escape(linha[last:m.start()]))
@@ -377,7 +429,8 @@ def criar_rascunho(para: str, assunto: str, corpo: str, cc: str | None = None,
     """Cria um rascunho na pasta Rascunhos da caixa. NÃO envia.
 
     para: um ou mais emails separados por vírgula.
-    corpo: texto simples do email.
+    corpo: texto simples do email. Para um link num texto escreve [texto](https://endereço):
+           no email fica só o texto, clicável.
     responder_a_uid: uid do email a que se responde (fica na mesma conversa).
     """
     box = _connect()
@@ -404,7 +457,7 @@ def criar_rascunho(para: str, assunto: str, corpo: str, cc: str | None = None,
                 subject = os_subj if os_subj.lower().startswith("re:") else "Re: " + os_subj
         msg["Subject"] = subject
         corpo = _sig_space(corpo)
-        msg.set_content(corpo)
+        msg.set_content(_plain(corpo))
         msg.add_alternative(_html_body(corpo), subtype="html")
         try:
             drafts = _find_folder(box, "\\Drafts", ["Drafts", "Rascunhos", "INBOX.Drafts"])
