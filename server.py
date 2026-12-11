@@ -345,22 +345,30 @@ def _sig_space(texto: str) -> str:
 
 
 def _html_body(texto: str) -> str:
-    """Texto simples em HTML com a fonte de sistema; links da assinatura clicáveis."""
+    """Texto simples em HTML, sempre em Arial; links da assinatura clicáveis.
+
+    A fonte vai escrita em todos os elementos (e não só no bloco de fora), porque o
+    Outlook e alguns editores de rascunhos não herdam a fonte e caem em Times."""
+    st = f"font-family:{_FONT};font-size:14px;line-height:1.45;color:#000000"
+
     def linkify(linha: str) -> str:
         out, last = [], 0
         for m in _LINK.finditer(linha):
             out.append(html.escape(linha[last:m.start()]))
             url = m.group(1)
             href = url if url.lower().startswith("http") else "https://" + url
-            out.append(f'<a href="{html.escape(href)}" style="color:#1a0dab">{html.escape(url)}</a>')
+            out.append(f'<a href="{html.escape(href)}" style="font-family:{_FONT};color:#1a0dab">'
+                       f'{html.escape(url)}</a>')
             last = m.end()
         out.append(html.escape(linha[last:]))
         return "".join(out)
     paras = [p for p in texto.replace("\r\n", "\n").split("\n\n")]
     blocos = "".join(
-        f'<p style="margin:0 0 14px 0">{"<br>".join(linkify(l) for l in p.split(chr(10)))}</p>' for p in paras)
-    return (f'<!DOCTYPE html><html><body style="margin:0"><div style="font-family:{_FONT};'
-            f'font-size:14px;line-height:1.45;color:#000">{blocos}</div></body></html>')
+        f'<p style="{st};margin:0 0 14px 0"><font face="Arial">'
+        f'{"<br>".join(linkify(l) for l in p.split(chr(10)))}</font></p>' for p in paras)
+    return ('<!DOCTYPE html><html><head><meta charset="utf-8">'
+            f'<style>body,div,p,span,a,td,font{{font-family:{_FONT} !important}}</style></head>'
+            f'<body style="margin:0;{st}"><div style="{st}">{blocos}</div></body></html>')
 
 
 @mcp.tool()
